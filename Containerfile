@@ -86,8 +86,8 @@ WORKDIR /onnxruntime
 RUN git clone --recursive --depth 1 --branch main https://github.com/microsoft/onnxruntime.git . || \
     git clone --recursive --depth 1 https://github.com/microsoft/onnxruntime.git .
 
-# Install NumPy (required for Python bindings)
-RUN pip3 install numpy
+# Install Python dependencies required for building the wheel
+RUN pip3 install numpy packaging wheel setuptools
 
 # Build ONNX Runtime with CUDA support
 # Note: TensorRT disabled for now as it's not available in apt for ARM64
@@ -111,7 +111,7 @@ export CFLAGS="-O2 -pipe"
   --build_wheel \
   --skip_tests \
   --allow_running_as_root \
-  --cmake_extra_defines CMAKE_CXX_FLAGS="-O2 -pipe" CMAKE_C_FLAGS="-O2 -pipe"
+  --cmake_extra_defines CMAKE_CXX_FLAGS="-O2 -pipe" CMAKE_C_FLAGS="-O2 -pipe" onnxruntime_BUILD_UNIT_TESTS=OFF
 EOF
 
 # Stage 2: Runtime image with UBI 9 base
@@ -127,8 +127,14 @@ RUN dnf install -y \
 COPY --from=build /onnxruntime/build/Linux/Release/dist/*.whl /tmp/
 
 # Install ONNX Runtime Python wheel
-RUN pip3 install --no-cache-dir /tmp/*.whl && \
-    rm -f /tmp/*.whl
+# Manually extract and install to bypass platform tag check (wheel built on Ubuntu, installing on UBI)
+RUN dnf install -y unzip && \
+    PYTHON_SITE=$(python3 -c "import site; print(site.getsitepackages()[0])") && \
+    mkdir -p ${PYTHON_SITE} && \
+    unzip -q /tmp/*.whl -d /tmp/wheel_extract && \
+    cp -r /tmp/wheel_extract/onnxruntime* ${PYTHON_SITE}/ && \
+    pip3 install --no-cache-dir numpy protobuf coloredlogs flatbuffers packaging sympy && \
+    rm -rf /tmp/*.whl /tmp/wheel_extract
 
 # Copy ONNX Runtime C++ libraries and headers
 # Shared libraries are typically in build/Linux/Release/
@@ -136,7 +142,11 @@ COPY --from=build /onnxruntime/build/Linux/Release/libonnxruntime.so* /usr/local
 # Headers are in the include/ directory at the root of the repository
 COPY --from=build /onnxruntime/include/ /usr/local/include/onnxruntime/
 # Also copy any additional library files that might be needed
-RUN ldconfig /usr/local/lib || true
+# Create symbolic links for ldconfig if needed
+RUN if [ -f /usr/local/lib/libonnxruntime.so.1 ] && [ ! -L /usr/local/lib/libonnxruntime.so.1 ]; then \
+      ln -sf libonnxruntime.so.1 /usr/local/lib/libonnxruntime.so || true; \
+    fi && \
+    ldconfig /usr/local/lib || true
 
 # Copy CUDA libraries from build stage to /opt/cuda/lib/
 # Following the user's example pattern
