@@ -1,26 +1,53 @@
 # Stage 1: Build ONNX Runtime with CUDA 12.8 and TensorRT support
 FROM docker.io/library/ubuntu:22.04 AS build
 
+# Set environment to avoid interactive prompts during package installation
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=UTC
+
 # Install build dependencies
+# Use Python 3.11 to match runtime stage
 RUN bash <<EOF
 set -euxo pipefail
 
+# Pre-configure tzdata to avoid interactive prompts
+ln -fs /usr/share/zoneinfo/UTC /etc/localtime
+echo "UTC" > /etc/timezone
 apt-get update
 apt-get -y install \
   curl \
   build-essential \
   git \
-  python3 \
-  python3-dev \
-  python3-pip \
-  python3-setuptools \
-  python3-wheel \
+  software-properties-common \
+  lsb-release
+
+# Install Python 3.11 from deadsnakes PPA (Ubuntu 22.04 has Python 3.10 by default)
+add-apt-repository -y ppa:deadsnakes/ppa
+apt-get update
+apt-get -y install \
+  python3.11 \
+  python3.11-dev \
+  python3.11-distutils \
   libopenblas-dev \
   wget \
   unzip \
-  patchelf \
-  software-properties-common \
-  lsb-release
+  patchelf
+
+# Install pip for Python 3.11
+curl -sS https://bootstrap.pypa.io/get-pip.py | python3.11
+
+# Create symlink so python3 points to python3.11
+update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+
+# Create pip3.11 wrapper script (get-pip.py doesn't create pip3.11 symlink)
+cat > /usr/bin/pip3.11 << 'PIPEOF'
+#!/bin/bash
+exec python3.11 -m pip "$@"
+PIPEOF
+chmod +x /usr/bin/pip3.11
+
+# Set up pip3 alternative
+update-alternatives --install /usr/bin/pip3 pip3 /usr/bin/pip3.11 1
 
 # Install newer CMake (3.28+ required for ONNX Runtime)
 # Using Kitware's APT repository (Ubuntu 22.04 = jammy)
@@ -33,6 +60,10 @@ EOF
 # Install CUDA 12.8 libraries from .deb packages
 RUN bash <<EOF
 set -euxo pipefail
+
+# Ensure non-interactive mode is set
+export DEBIAN_FRONTEND=noninteractive
+export TZ=UTC
 
 curl -O https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-keyring_1.1-1_all.deb
 dpkg -i cuda-keyring_1.1-1_all.deb
@@ -63,6 +94,10 @@ EOF
 RUN bash <<EOF
 set -euxo pipefail
 
+# Ensure non-interactive mode is set
+export DEBIAN_FRONTEND=noninteractive
+export TZ=UTC
+
 # Try to install TensorRT if available in the repository
 apt-get update || true
 if apt-get -y install tensorrt 2>/dev/null; then
@@ -87,7 +122,7 @@ RUN git clone --recursive --depth 1 --branch main https://github.com/microsoft/o
     git clone --recursive --depth 1 https://github.com/microsoft/onnxruntime.git .
 
 # Install Python dependencies required for building the wheel
-RUN pip3 install numpy packaging wheel setuptools
+RUN python3.11 -m pip install numpy packaging wheel setuptools
 
 # Build ONNX Runtime with CUDA support
 # Note: TensorRT disabled for now as it's not available in apt for ARM64
@@ -118,9 +153,11 @@ EOF
 FROM registry.access.redhat.com/ubi9/ubi:latest
 
 # Install runtime dependencies
+# Install Python 3.11 to match the build environment (Python 3.10)
 RUN dnf install -y \
-  python3 \
-  python3-pip \
+  python3.11 \
+  python3.11-pip \
+  python3.11-devel \
   && dnf clean all
 
 # Copy ONNX Runtime Python wheel from build stage
@@ -128,19 +165,28 @@ COPY --from=build /onnxruntime/build/Linux/Release/dist/*.whl /tmp/
 
 # Install ONNX Runtime Python wheel
 # Manually extract and install to bypass platform tag check (wheel built on Ubuntu, installing on UBI)
+# Note: Wheel is built for Python 3.10, but we'll use Python 3.11 which should be compatible
 RUN dnf install -y unzip && \
-    PYTHON_SITE=$(python3 -c "import site; print(site.getsitepackages()[0])") && \
+    PYTHON_SITE=$(python3.11 -c "import site; print(site.getsitepackages()[0])") && \
     mkdir -p ${PYTHON_SITE} && \
     unzip -q /tmp/*.whl -d /tmp/wheel_extract && \
     cp -r /tmp/wheel_extract/onnxruntime* ${PYTHON_SITE}/ && \
-    pip3 install --no-cache-dir numpy protobuf coloredlogs flatbuffers packaging sympy && \
-    rm -rf /tmp/*.whl /tmp/wheel_extract
+    python3.11 -m pip install --no-cache-dir numpy protobuf coloredlogs flatbuffers packaging sympy && \
+    rm -rf /tmp/*.whl /tmp/wheel_extract && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python3
 
 # Copy ONNX Runtime C++ libraries and headers
 # Shared libraries are typically in build/Linux/Release/
 COPY --from=build /onnxruntime/build/Linux/Release/libonnxruntime.so* /usr/local/lib/
 # Headers are in the include/ directory at the root of the repository
 COPY --from=build /onnxruntime/include/ /usr/local/include/onnxruntime/
+
+# Copy required C++ standard library from build stage (Ubuntu 22.04 has newer libstdc++)
+# This is needed because ONNX Runtime was built on Ubuntu but runs on UBI 9
+RUN mkdir -p /opt/gcc-libs
+COPY --from=build /usr/lib/aarch64-linux-gnu/libstdc++.so.6* /opt/gcc-libs/
+COPY --from=build /usr/lib/aarch64-linux-gnu/libgcc_s.so.1* /opt/gcc-libs/
+
 # Also copy any additional library files that might be needed
 # Create symbolic links for ldconfig if needed
 RUN if [ -f /usr/local/lib/libonnxruntime.so.1 ] && [ ! -L /usr/local/lib/libonnxruntime.so.1 ]; then \
@@ -188,7 +234,7 @@ COPY --from=build --chmod=0555 \
   /opt/cuda/lib/
 
 # Set environment variables
-ENV LD_LIBRARY_PATH=/opt/cuda/lib:/usr/local/lib:${LD_LIBRARY_PATH}
+ENV LD_LIBRARY_PATH=/opt/cuda/lib:/usr/local/lib:/opt/gcc-libs:${LD_LIBRARY_PATH}
 ENV CUDA_HOME=/usr/local/cuda-12.8
 ENV PATH=${CUDA_HOME}/bin:${PATH}
 
